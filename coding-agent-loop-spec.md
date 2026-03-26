@@ -644,6 +644,16 @@ For Claude Opus 4.6, Opus 4.5, Sonnet 4.5, Haiku 4.5, and older Claude models. A
 
 **Provider options:** The Anthropic profile should pass beta headers (e.g., for extended thinking, 1M context) via `provider_options.anthropic.beta_headers`.
 
+**Vertex AI support:** Claude models can be accessed via Google Cloud's Vertex AI in addition to the direct Anthropic API. When using Vertex AI, the provider is set to `"vertex"` and authentication uses Google Cloud credentials (service account key or Application Default Credentials) rather than an Anthropic API key. The model identifiers are the same (e.g., `claude-opus-4-6`, `claude-sonnet-4-5`). Required environment variables for Vertex AI:
+
+| Variable | Description |
+|---|---|
+| `ANTHROPIC_VERTEX_PROJECT_ID` | Google Cloud project ID |
+| `CLOUD_ML_REGION` | Google Cloud region (e.g., `us-east5`) |
+| `GOOGLE_APPLICATION_CREDENTIALS` | Path to service account key file (optional if using ADC) |
+
+The Unified LLM Client handles the Vertex AI transport transparently -- the Anthropic profile's tools and system prompt are identical regardless of whether the direct API or Vertex AI is used.
+
 ### 3.6 Gemini Profile (gemini-cli-aligned)
 
 For Gemini 3 Pro/Flash and other Gemini 3+ models. Aligned with the gemini-cli toolset and preserves its key affordances where practical.
