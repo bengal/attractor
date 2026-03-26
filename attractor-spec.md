@@ -1662,121 +1662,155 @@ Pre-hook failures (non-zero exit) skip the tool call and are recorded in the sta
 
 ### 10.1 Overview
 
-Edge conditions use a minimal boolean expression language to gate edge eligibility during routing. The language is deliberately simple to keep routing deterministic and inspectable.
+Edge conditions use a boolean expression language to gate edge eligibility during routing. The language supports comparison operators, logical connectives (`and`, `or`, `not`), parenthesised sub-expressions, and variable references with the `$` prefix.
 
 ### 10.2 Grammar
 
 ```
-ConditionExpr  ::= Clause ( '&&' Clause )*
-Clause         ::= Key Operator Literal
-Key            ::= 'outcome'
-                 | 'preferred_label'
-                 | 'context.' Path
-Path           ::= Identifier ( '.' Identifier )*
-Operator       ::= '=' | '!='
-Literal        ::= String | Integer | Boolean | BareLiteral
-BareLiteral    ::= [A-Za-z_][A-Za-z0-9_.:-]*
+expr       ::= or_expr
+or_expr    ::= and_expr ('or' and_expr)*
+and_expr   ::= not_expr ('and' not_expr)*
+not_expr   ::= 'not' not_expr | cmp_expr
+cmp_expr   ::= primary (cmp_op primary)?
+primary    ::= '(' expr ')' | variable | literal
+cmp_op     ::= '=' | '!=' | '>' | '<' | '>=' | '<='
+
+variable   ::= '$' Identifier ('.' Identifier)*
+literal    ::= String | Number | Boolean | BareWord
+String     ::= '"' ... '"' | "'" ... "'"
+Number     ::= '-'? ( Digits '.' Digits? | '.' Digits | Digits )
+Boolean    ::= 'true' | 'false'
+BareWord   ::= [A-Za-z_][A-Za-z0-9_]*
 ```
+
+Keywords `and`, `or`, `not`, `true`, `false` are case-insensitive.
 
 ### 10.3 Semantics
 
-- Clauses are AND-combined, evaluated left to right.
-- `outcome` refers to the executing node's outcome status (`success`, `retry`, `fail`, `partial_success`).
-- `preferred_label` refers to the `preferred_label` value from the node's outcome.
-- `context.*` keys look up values from the run context. Missing keys compare as empty strings (never equal to non-empty values).
-- String comparison is exact and case-sensitive.
-- All clauses must evaluate to true for the condition to pass.
+- Expressions are fully parsed into an AST before evaluation. Operator precedence: `not` (highest) > comparison > `and` > `or` (lowest). Parentheses override precedence.
+- `$outcome` refers to the executing node's outcome status (`success`, `retry`, `fail`, `partial_success`).
+- `$outcome.<field>` accesses fields of the outcome object (e.g., `$outcome.status`).
+- `$context.<key>` looks up a value from the run context.
+- `$<key>` (without prefix) performs a direct context lookup. Missing keys resolve to the empty string.
+- String comparison is case-insensitive for `=` and `!=`.
+- Numeric comparison coerces strings to numbers when one side is numeric.
 
 ### 10.4 Variable Resolution
 
 ```
-FUNCTION resolve_key(key, outcome, context) -> String:
-    IF key == "outcome":
+FUNCTION resolve_var(name, outcome, context) -> Any:
+    -- outcome shortcuts
+    IF name == "outcome":
         RETURN outcome.status as string
-    IF key == "preferred_label":
-        RETURN outcome.preferred_label
-    IF key starts with "context.":
-        value = context.get(key)
-        IF value is not NONE:
-            RETURN string(value)
-        -- Also try without "context." prefix for convenience
-        value = context.get(key without "context." prefix)
-        IF value is not NONE:
-            RETURN string(value)
-        RETURN ""
-    -- Direct context lookup for unqualified keys
-    value = context.get(key)
-    IF value is not NONE:
-        RETURN string(value)
-    RETURN ""
+    IF name starts with "outcome.":
+        field = name after "outcome."
+        RETURN getattr(outcome, field) or ""
+
+    -- context.* references
+    IF name starts with "context.":
+        key = name after "context."
+        RETURN context.get(key, "")
+
+    -- Direct context lookup for unqualified names
+    RETURN context.get(name, "")
 ```
 
-### 10.5 Evaluation
+### 10.5 Comparison
 
 ```
-FUNCTION evaluate_condition(condition, outcome, context) -> Boolean:
-    IF condition is empty:
+FUNCTION compare(left, op, right) -> Boolean:
+    -- Boolean handling: bool is a subclass of int in some languages,
+    -- so isinstance(True, int) is true. To avoid bool("false") == True
+    -- during type coercion, compare booleans as lowercase strings.
+    IF either left or right is a boolean:
+        left  = lowercase(string(left))
+        right = lowercase(string(right))
+
+    -- Numeric coercion: if one side is a number and the other is a string,
+    -- attempt to parse the string as the same numeric type.
+    ELSE IF one side is string and the other is numeric:
+        TRY: coerce the string to the numeric type
+        CATCH: leave both as-is (string comparison)
+
+    -- Operators
+    IF op == "=":
+        IF both are strings: RETURN lowercase(left) == lowercase(right)
+        RETURN left == right
+    IF op == "!=":
+        IF both are strings: RETURN lowercase(left) != lowercase(right)
+        RETURN left != right
+    IF op == ">":  RETURN left > right
+    IF op == "<":  RETURN left < right
+    IF op == ">=": RETURN left >= right
+    IF op == "<=": RETURN left <= right
+```
+
+The boolean coercion rule is critical: in languages where `bool` is a subclass of `int` (e.g., Python), `isinstance(True, int)` returns `True`, and naive numeric coercion of `"false"` via `bool("false")` returns `True` (non-empty string). Converting both sides to lowercase strings (`"true"`, `"false"`) before comparison avoids this class of bugs.
+
+### 10.6 Evaluation
+
+```
+FUNCTION evaluate_condition(expr, outcome, context) -> Boolean:
+    IF expr is empty or whitespace:
         RETURN true  -- no condition means always eligible
-
-    clauses = split(condition, "&&")
-    FOR EACH clause IN clauses:
-        clause = trim(clause)
-        IF clause is empty:
-            CONTINUE
-        IF NOT evaluate_clause(clause, outcome, context):
-            RETURN false
-    RETURN true
+    tokens = tokenize(expr)
+    tree = parse(tokens)
+    result = eval_node(tree, outcome, context)
+    RETURN bool(result)
 
 
-FUNCTION evaluate_clause(clause, outcome, context) -> Boolean:
-    IF clause contains "!=":
-        (key, value) = split(clause, "!=", max=1)
-        RETURN resolve_key(trim(key), outcome, context) != parse_literal(value)
-    ELSE IF clause contains "=":
-        (key, value) = split(clause, "=", max=1)
-        RETURN resolve_key(trim(key), outcome, context) == parse_literal(value)
-    ELSE:
-        -- Bare key: check if truthy
-        RETURN bool(resolve_key(trim(clause), outcome, context))
-
-
-FUNCTION parse_literal(value) -> String:
-    value = trim(value)
-    IF value starts with '"' AND value ends with '"':
-        RETURN unescape_string(value[1..-2])
-    RETURN value
+FUNCTION eval_node(node, outcome, context) -> Any:
+    IF node is Literal:
+        RETURN node.value
+    IF node is Variable:
+        RETURN resolve_var(node.name, outcome, context)
+    IF node is UnaryOp("not"):
+        RETURN NOT eval_node(node.operand, outcome, context)
+    IF node is BinaryOp:
+        left  = eval_node(node.left, outcome, context)
+        right = eval_node(node.right, outcome, context)
+        IF node.op == "and": RETURN bool(left) AND bool(right)
+        IF node.op == "or":  RETURN bool(left) OR bool(right)
+        RETURN compare(left, node.op, right)
 ```
 
-### 10.6 Examples
+### 10.7 Examples
 
 ```
 -- Route on success
-plan -> implement [condition="outcome=success"]
+plan -> implement [condition="$outcome = success"]
 
 -- Route on failure
-plan -> fix [condition="outcome=fail"]
+plan -> fix [condition="$outcome != success"]
 
--- Route on success AND a context flag
-validate -> deploy [condition="outcome=success && context.tests_passed=true"]
+-- Route on a context flag (direct variable reference)
+next_item -> understand [condition="$has_next_item = true"]
+next_item -> report     [condition="$has_next_item != true"]
 
--- Route when a context value is not a specific value
-review -> iterate [condition="context.loop_state!=exhausted"]
+-- Logical OR
+gate -> escalate [condition="$outcome = fail or $retries_exhausted = true"]
+
+-- Logical NOT
+gate -> proceed [condition="not $skip_validation = true"]
+
+-- Numeric comparison
+gate -> fast_path [condition="$item_count < 5"]
+
+-- Parenthesised sub-expressions
+gate -> retry [condition="($outcome = fail or $outcome = retry) and $attempt_count < 3"]
 
 -- Route based on preferred label
-gate -> fix [condition="preferred_label=Fix"]
+gate -> fix [condition="$outcome.preferred_label = Fix"]
+
+-- Context-qualified lookup
+validate -> deploy [condition="$context.tests_passed = true"]
 ```
 
-### 10.7 Extended Operators (Future)
+### 10.8 Legacy Syntax
 
-The current condition language supports only `=` (equals) and `!=` (not equals) with AND (`&&`) conjunction. Future versions may add:
+For backwards compatibility, conditions may omit the `$` prefix on variable names. Bare words that are not keywords (`and`, `or`, `not`, `true`, `false`) and do not appear as the right-hand side of a comparison are treated as variable references. However, the `$` prefix is the preferred and unambiguous form.
 
-- `contains` -- substring or set membership
-- `matches` -- regular expression matching
-- `OR` -- disjunction
-- `NOT` -- negation
-- `>`, `<`, `>=`, `<=` -- numeric comparison
-
-These are documented here as potential extensions. Implementations should not add them without updating the grammar and validation rules.
+The `&&` conjunction syntax from earlier versions is no longer needed (use `and` instead) but implementations may accept it as an alias.
 
 ---
 
@@ -1868,12 +1902,18 @@ This section defines how to validate that an implementation of this spec is comp
 
 ### 11.9 Condition Expressions
 
-- [ ] `=` (equals) operator works for string comparison
+- [ ] `=` (equals) operator works for case-insensitive string comparison
 - [ ] `!=` (not equals) operator works
-- [ ] `&&` (AND) conjunction works with multiple clauses
-- [ ] `outcome` variable resolves to the current node's outcome status
-- [ ] `preferred_label` variable resolves to the outcome's preferred label
-- [ ] `context.*` variables resolve to context values (missing keys = empty string)
+- [ ] `>`, `<`, `>=`, `<=` comparison operators work with numeric coercion
+- [ ] `and` logical conjunction works
+- [ ] `or` logical disjunction works
+- [ ] `not` logical negation works
+- [ ] Parenthesised sub-expressions override precedence
+- [ ] `$outcome` variable resolves to the current node's outcome status
+- [ ] `$outcome.<field>` resolves to outcome fields (e.g., `$outcome.preferred_label`)
+- [ ] `$context.<key>` variables resolve to context values (missing keys = empty string)
+- [ ] `$<key>` direct context variable references work (missing keys = empty string)
+- [ ] Boolean values are compared as lowercase strings (avoids `bool("false") == True` bug)
 - [ ] Empty condition always evaluates to true (unconditional edge)
 
 ### 11.10 Model Stylesheet
@@ -1914,6 +1954,9 @@ Run this validation matrix -- each cell must pass:
 | Edge selection: condition match wins over weight  | [ ] |
 | Edge selection: weight breaks ties for unconditional edges | [ ] |
 | Edge selection: lexical tiebreak as final fallback | [ ] |
+| Condition: `$var = true` with bool context value resolves correctly | [ ] |
+| Condition: `$a = x or $b = y` disjunction works | [ ] |
+| Condition: `not $flag = true` negation works | [ ] |
 | Context updates from one node are visible to the next | [ ] |
 | Checkpoint save and resume produces same result   | [ ] |
 | Stylesheet applies model override to nodes by shape | [ ] |
